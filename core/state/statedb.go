@@ -372,6 +372,87 @@ func (s *StateDB) GetNonce(addr common.Address) uint64 {
 	return 0
 }
 
+// AccountBalanceNonce holds the balance and nonce read for an account without
+// constructing a full StateObject.
+type AccountBalanceNonce struct {
+	Balance *uint256.Int
+	Nonce   uint64
+	Valid   bool
+}
+
+// PrefetchBalanceAndNonce reads balances and nonces for addrs directly from the
+// underlying StateReader without mutating StateDB, returning a flat slice aligned
+// 1:1 with addrs (zero extra map allocation). Safe to call outside txpool locks
+// on a freshly opened read-only StateDB (no dirty state objects). Returns nil
+// when StateDB has in-memory mutations or no reader.
+func (s *StateDB) PrefetchBalanceAndNonce(addrs []common.Address, workers int) []AccountBalanceNonce {
+	if s == nil || s.reader == nil || len(addrs) == 0 {
+		return nil
+	}
+	if len(s.stateObjects) != 0 || len(s.stateObjectsDestruct) != 0 {
+		return nil
+	}
+	var sr StateReader = s.reader
+	if agg, ok := s.reader.(*reader); ok && agg.StateReader != nil {
+		sr = agg.StateReader
+	}
+	// Bypass per-StateDB account cache wrapper so one-shot bulk prefetch does
+	// not contend on accountLock or allocate 90k single-use cache entries.
+	switch r := sr.(type) {
+	case *stateReaderWithStats:
+		if r.stateReaderWithCache != nil && r.stateReaderWithCache.StateReader != nil {
+			sr = r.stateReaderWithCache.StateReader
+		}
+	case *stateReaderWithCache:
+		if r.StateReader != nil {
+			sr = r.StateReader
+		}
+	}
+
+	results := make([]AccountBalanceNonce, len(addrs))
+	readRange := func(start, end int) {
+		for i := start; i < end; i++ {
+			acct, err := sr.Account(addrs[i])
+			if err != nil {
+				continue
+			}
+			if acct == nil {
+				results[i] = AccountBalanceNonce{Balance: common.U2560, Nonce: 0, Valid: true}
+			} else {
+				results[i] = AccountBalanceNonce{Balance: acct.Balance, Nonce: acct.Nonce, Valid: true}
+			}
+		}
+	}
+
+	if workers <= 1 || len(addrs) < 256 {
+		readRange(0, len(addrs))
+	} else {
+		if maxW := len(addrs) / 64; workers > maxW {
+			workers = maxW
+		}
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		chunk := (len(addrs) + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			start := w * chunk
+			if start >= len(addrs) {
+				wg.Done()
+				continue
+			}
+			end := start + chunk
+			if end > len(addrs) {
+				end = len(addrs)
+			}
+			go func(sIdx, eIdx int) {
+				defer wg.Done()
+				readRange(sIdx, eIdx)
+			}(start, end)
+		}
+		wg.Wait()
+	}
+	return results
+}
+
 // GetBalanceAndNonce reads account fields without constructing an EVM state
 // object. Cached mutations still take precedence over the underlying reader.
 // The returned balance must not be modified by the caller.

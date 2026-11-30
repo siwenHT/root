@@ -717,3 +717,20 @@ func (l *pricedList) SetBaseFee(baseFee *big.Int) {
 	l.urgent.baseFee = base
 	l.Reheap()
 }
+
+// UpdateBaseFee updates the base fee during block-reset maintenance when the caller
+// already tracks removals via removed. If the base fee is unchanged (e.g., BSC blocks
+// where pendingBaseFee stays 0), it avoids an unconditional O(N log N) Reheap on every
+// block and relies on Removed's 25% stale threshold instead.
+func (l *pricedList) UpdateBaseFee(baseFee *big.Int, removed int) {
+	base := new(uint256.Int)
+	if baseFee != nil {
+		base.SetFromBig(baseFee)
+	}
+	if l.urgent.baseFee != nil && l.urgent.baseFee.Cmp(base) == 0 {
+		l.Removed(removed)
+		return
+	}
+	l.urgent.baseFee = base
+	l.Reheap()
+}

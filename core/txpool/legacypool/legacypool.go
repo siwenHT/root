@@ -19,6 +19,7 @@ package legacypool
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"math/big"
@@ -1255,6 +1256,8 @@ func (pool *LegacyPool) scheduleReorgLoop() {
 	}
 }
 
+const pendingPrefetchWorkers = 6
+
 // runReorg runs reset and promoteExecutables on behalf of scheduleReorgLoop.
 func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, dirtyAccounts *accountSet, events map[common.Address]*SortedMap) {
 	defer func(t0 time.Time) {
@@ -1268,7 +1271,48 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		// the flatten operation can be avoided.
 		promoteAddrs = dirtyAccounts.flatten()
 	}
+
+	var (
+		targetHead      *types.Header
+		prefetchedState *state.StateDB
+		stateErr        error
+		prefetchedAddrs []common.Address
+		prefetchedVals  []state.AccountBalanceNonce
+		prefetchDur     time.Duration
+	)
+	if reset != nil {
+		prefetchStart := time.Now()
+		targetHead = reset.newHead
+		if targetHead == nil {
+			targetHead = pool.chain.CurrentBlock()
+		}
+		if targetHead != nil {
+			prefetchedState, stateErr = pool.chain.StateAt(targetHead)
+			if stateErr == nil && prefetchedState != nil {
+				pool.mu.RLock()
+				prefetchedAddrs = make([]common.Address, 0, len(pool.pending))
+				for addr := range pool.pending {
+					prefetchedAddrs = append(prefetchedAddrs, addr)
+				}
+				pool.mu.RUnlock()
+				prefetchedVals = prefetchedState.PrefetchBalanceAndNonce(prefetchedAddrs, pendingPrefetchWorkers)
+			}
+		}
+		prefetchDur = time.Since(prefetchStart)
+	}
+
+	lockWaitStart := time.Now()
 	pool.mu.Lock()
+	lockAcquired := time.Now()
+	var (
+		resetDone    time.Time
+		promoteDone  time.Time
+		demoteDone   time.Time
+		pricedDone   time.Time
+		truncDone    time.Time
+		stateUpdated bool
+		pendingCount int
+	)
 	if reset != nil {
 		if reset.newHead != nil && reset.oldHead != nil {
 			// Discard the transactions with the gas limit higher than the cap at the
@@ -1288,7 +1332,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 			}
 		}
 		// Reset from the old head to the new, rescheduling any reorged transactions
-		pool.reset(reset.oldHead, reset.newHead)
+		stateUpdated = pool.resetWithState(reset.oldHead, targetHead, prefetchedState, stateErr)
 
 		// Nonces were reset, discard any events that became stale
 		for addr := range events {
@@ -1299,38 +1343,50 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		}
 		// Reset needs promote for all addresses
 		promoteAddrs = pool.queue.addresses()
+		resetDone = time.Now()
 	}
 	// Check for pending transactions for every account that sent new ones
 	promoted := pool.promoteExecutables(promoteAddrs)
+	promoteDone = time.Now()
 
 	// If a new block appeared, validate the pool of pending transactions. This will
 	// remove any transaction that has been included in the block or was invalidated
 	// because of another transaction (e.g. higher gas price).
 	if reset != nil {
-		pool.demoteUnexecutables()
+		var (
+			demoteAddrs []common.Address
+			demoteVals  []state.AccountBalanceNonce
+		)
+		if stateUpdated && len(prefetchedVals) == len(prefetchedAddrs) {
+			demoteAddrs = prefetchedAddrs
+			demoteVals = prefetchedVals
+		}
+		nonces, removed := pool.demoteUnexecutablesWithPrefetch(demoteAddrs, demoteVals, true)
+		demoteDone = time.Now()
 		if reset.newHead != nil {
 			if pool.chainconfig.IsLondon(new(big.Int).Add(reset.newHead.Number, big.NewInt(1))) {
 				pendingBaseFee := eip1559.CalcBaseFee(pool.chainconfig, reset.newHead)
-				pool.priced.SetBaseFee(pendingBaseFee)
+				pool.priced.UpdateBaseFee(pendingBaseFee, removed)
 			} else {
 				pool.priced.Reheap()
 			}
+		} else if removed > 0 {
+			pool.priced.Removed(removed)
 		}
-		// Update all accounts to the latest known pending nonce
-		nonces := make(map[common.Address]uint64, len(pool.pending))
-		for addr, list := range pool.pending {
-			highestPending := list.LastElement()
-			nonces[addr] = highestPending.Nonce() + 1
-		}
+		pricedDone = time.Now()
+		// Update all accounts to the latest known pending nonce (collected during demotion).
 		pool.pendingNonces.setAll(nonces)
 	}
 	// Ensure pool.queue and pool.pending sizes stay within the configured limits.
 	pool.truncatePending()
 	pool.truncateQueue()
+	truncDone = time.Now()
+	pendingCount = len(pool.pending)
 
 	dropBetweenReorgHistogram.Update(int64(pool.changesSinceReorg))
 	pool.changesSinceReorg = 0 // Reset change counter
 	pool.mu.Unlock()
+	lockReleased := time.Now()
 
 	// Notify subsystems for newly added transactions
 	for _, tx := range promoted {
@@ -1340,6 +1396,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		}
 		events[addr].Put(tx)
 	}
+	var feedDur time.Duration
 	if len(events) > 0 {
 		var txs []*types.Transaction
 		for _, set := range events {
@@ -1347,16 +1404,49 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		}
 		trace := tracePendingPool(txs)
 		begin := trace.now()
+		feedStart := time.Now()
 		pool.txFeed.Send(core.NewTxsEvent{Txs: txs})
+		feedDur = time.Since(feedStart)
 		end := trace.now()
 		trace.mark("feed_emit_begin", begin)
 		trace.mark("feed_emit_end", end)
+	}
+	if reset != nil {
+		var parentHash common.Hash
+		if targetHead != nil {
+			parentHash = targetHead.Hash()
+		}
+		pendingtrace.RecordAt(pendingtrace.Event{
+			Hash:      common.Hash{},
+			Stage:     "reorg_reset_done",
+			Operation: pendingtrace.NextID(),
+			Source:    "legacy_pool",
+			Parent:    parentHash,
+			WaitUS:    lockAcquired.Sub(lockWaitStart).Microseconds(),
+			SlackUS:   lockReleased.Sub(lockAcquired).Microseconds(),
+			Outcome: fmt.Sprintf(
+				"prefetch_us=%d reset_us=%d promote_us=%d demote_us=%d priced_us=%d trunc_us=%d feed_us=%d pending=%d prefetched=%d",
+				prefetchDur.Microseconds(),
+				resetDone.Sub(lockAcquired).Microseconds(),
+				promoteDone.Sub(resetDone).Microseconds(),
+				demoteDone.Sub(promoteDone).Microseconds(),
+				pricedDone.Sub(demoteDone).Microseconds(),
+				truncDone.Sub(pricedDone).Microseconds(),
+				feedDur.Microseconds(),
+				pendingCount,
+				len(prefetchedVals),
+			),
+		}, time.Now())
 	}
 }
 
 // reset retrieves the current state of the blockchain and ensures the content
 // of the transaction pool is valid with regard to the chain state.
 func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
+	pool.resetWithState(oldHead, newHead, nil, nil)
+}
+
+func (pool *LegacyPool) resetWithState(oldHead, newHead *types.Header, prefetchedState *state.StateDB, prefetchedErr error) bool {
 	// If we're reorging an old state, reinject all dropped transactions
 	var reinject types.Transactions
 
@@ -1382,7 +1472,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 					// If we reorged to a same or higher number, then it's not a case of setHead
 					log.Warn("Transaction pool reset with missing old head",
 						"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
-					return
+					return false
 				}
 				// If the reorg ended up on a lower number, it's indicative of setHead being the cause
 				log.Debug("Skipping transaction reset caused by setHead",
@@ -1395,33 +1485,33 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 					// reorg caused by sync-reversion or explicit sethead back to an
 					// earlier block.
 					log.Warn("Transaction pool reset with missing new head", "number", newHead.Number, "hash", newHead.Hash())
-					return
+					return false
 				}
 				var discarded, included types.Transactions
 				for rem.NumberU64() > add.NumberU64() {
 					discarded = append(discarded, rem.Transactions()...)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						log.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return
+						return false
 					}
 				}
 				for add.NumberU64() > rem.NumberU64() {
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						log.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return
+						return false
 					}
 				}
 				for rem.Hash() != add.Hash() {
 					discarded = append(discarded, rem.Transactions()...)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						log.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return
+						return false
 					}
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						log.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return
+						return false
 					}
 				}
 				lost := make([]*types.Transaction, 0, len(discarded))
@@ -1439,10 +1529,18 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 	if newHead == nil {
 		newHead = pool.chain.CurrentBlock() // Special case during testing
 	}
-	statedb, err := pool.chain.StateAt(newHead)
+	var (
+		statedb *state.StateDB
+		err     error
+	)
+	if prefetchedState != nil || prefetchedErr != nil {
+		statedb, err = prefetchedState, prefetchedErr
+	} else {
+		statedb, err = pool.chain.StateAt(newHead)
+	}
 	if err != nil {
 		log.Error("Failed to reset txpool state", "err", err)
-		return
+		return false
 	}
 	pool.currentHead.Store(newHead)
 	pool.currentState = statedb
@@ -1452,6 +1550,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
 	core.SenderCacher().Recover(pool.signer, reinject)
 	pool.addTxsLocked(reinject, make([]error, len(reinject)))
+	return true
 }
 
 // promoteExecutables moves transactions that have become processable from the
@@ -1598,11 +1697,21 @@ func (pool *LegacyPool) truncateQueue() {
 // is always explicitly triggered by SetBaseFee and it would be unnecessary and wasteful
 // to trigger a re-heap is this function
 func (pool *LegacyPool) demoteUnexecutables() {
+	_, removed := pool.demoteUnexecutablesWithPrefetch(nil, nil, false)
+	if removed > 0 {
+		pool.priced.Removed(removed)
+	}
+}
+
+func (pool *LegacyPool) demoteUnexecutablesWithPrefetch(prefetchedAddrs []common.Address, prefetchedVals []state.AccountBalanceNonce, collectNonces bool) (map[common.Address]uint64, int) {
 	// Iterate over all accounts and demote any non-executable transactions
 	gasLimit := pool.currentHead.Load().GasLimit
-	for addr, list := range pool.pending {
-		balance, nonce := pool.currentState.GetBalanceAndNonce(addr)
-
+	var nonces map[common.Address]uint64
+	if collectNonces {
+		nonces = make(map[common.Address]uint64, len(pool.pending))
+	}
+	totalRemoved := 0
+	demoteOne := func(addr common.Address, list *list, balance *uint256.Int, nonce uint64) {
 		// Drop all transactions that are deemed too old (low nonce)
 		olds := list.Forward(nonce)
 		for _, tx := range olds {
@@ -1626,7 +1735,7 @@ func (pool *LegacyPool) demoteUnexecutables() {
 			// Internal shuffle shouldn't touch the lookup set.
 			pool.enqueueTx(hash, tx, false)
 		}
-		pool.priced.Removed(len(olds) + len(drops))
+		totalRemoved += len(olds) + len(drops)
 		pendingGauge.Dec(int64(len(olds) + len(drops) + len(invalids)))
 
 		// If there's a gap in front, alert (should never happen) and postpone all transactions
@@ -1648,8 +1757,50 @@ func (pool *LegacyPool) demoteUnexecutables() {
 			if _, ok := pool.queue.get(addr); !ok {
 				pool.reserver.Release(addr)
 			}
+		} else if nonces != nil {
+			nonces[addr] = list.LastElement().Nonce() + 1
 		}
 	}
+
+	if len(prefetchedAddrs) > 0 && len(prefetchedVals) == len(prefetchedAddrs) && nonces != nil {
+		// Pass 1: process all accounts snapshotted before the lock using flat O(1)
+		// slice indexing (zero prefetch map allocation). Every surviving account is
+		// recorded in nonces; every emptied account is deleted from pool.pending.
+		for i, addr := range prefetchedAddrs {
+			list := pool.pending[addr]
+			if list == nil {
+				continue
+			}
+			var (
+				balance *uint256.Int
+				nonce   uint64
+			)
+			if v := prefetchedVals[i]; v.Valid {
+				balance, nonce = v.Balance, v.Nonce
+			} else {
+				balance, nonce = pool.currentState.GetBalanceAndNonce(addr)
+			}
+			demoteOne(addr, list, balance, nonce)
+		}
+		// Pass 2: only runs if brand-new accounts entered pool.pending between the
+		// RLock snapshot and mu.Lock (or during reorg reinjection/promotion).
+		if len(nonces) < len(pool.pending) {
+			for addr, list := range pool.pending {
+				if _, done := nonces[addr]; done {
+					continue
+				}
+				balance, nonce := pool.currentState.GetBalanceAndNonce(addr)
+				demoteOne(addr, list, balance, nonce)
+			}
+		}
+		return nonces, totalRemoved
+	}
+
+	for addr, list := range pool.pending {
+		balance, nonce := pool.currentState.GetBalanceAndNonce(addr)
+		demoteOne(addr, list, balance, nonce)
+	}
+	return nonces, totalRemoved
 }
 
 // accountSet is simply a set of addresses to check for existence, and a signer
