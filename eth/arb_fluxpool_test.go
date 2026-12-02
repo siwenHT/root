@@ -213,3 +213,65 @@ func TestFluxPoolStateWithExplicitSettlerAndRejectsMalformedSettler(t *testing.T
 	}
 	checkPreparedPoolStateFixture(t, "testdata/fluxpool-state.json", fluxPoolRouter, true, "", read, get)
 }
+
+func TestFluxPoolStatesBatchMatchesSingleAndIsolatesErrors(t *testing.T) {
+	settler := common.HexToAddress("0xd52e8e422a352ac1afdc2bd6ec533d41b20acb7b")
+	badPool := common.HexToHash("0x1234").Hex()
+	poolHex := fluxPoolID.Hex()
+	read := func(c *poolCaller) ([]byte, error) { return readFluxPool(c, fluxPoolID, &settler) }
+	get := func(api *ArbAPI, args GetFluxPoolStateArgs) (*GetFluxPoolStateResult, error) {
+		for _, bad := range [][]string{nil, make([]string, 65), {"bad"}} {
+			if _, err := api.GetFluxPoolStates(GetFluxPoolStatesArgs{
+				PoolIDs:      bad,
+				ParentHash:   args.ParentHash,
+				BudgetMicros: args.BudgetMicros,
+			}); err == nil {
+				t.Fatalf("accepted invalid pool_ids %v", bad)
+			}
+		}
+		res, err := api.GetFluxPoolStates(GetFluxPoolStatesArgs{
+			PoolIDs:      []string{poolHex, badPool, poolHex},
+			Settler:      settler.Hex(),
+			ParentHash:   args.ParentHash,
+			RequestID:    args.RequestID,
+			PostHandle:   args.PostHandle,
+			BlockEnv:     args.BlockEnv,
+			BudgetMicros: args.BudgetMicros,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(res.States) != 3 {
+			t.Fatalf("expected 3 states, got %d", len(res.States))
+		}
+		if res.States[0].Error != "" || res.States[2].Error != "" {
+			t.Fatalf("unexpected valid pool error: %+v", res.States)
+		}
+		if res.States[0].Data == "" || res.States[0].Data != res.States[2].Data {
+			t.Fatalf("duplicate valid pool mismatch: %+v", res.States)
+		}
+		if res.States[1].Error == "" || res.States[1].Data != "" {
+			t.Fatalf("expected isolated error for unregistered pool: %+v", res.States[1])
+		}
+		// Also verify parent-only path without post_handle.
+		parentRes, err := api.GetFluxPoolStates(GetFluxPoolStatesArgs{
+			PoolIDs:      []string{poolHex, badPool},
+			Settler:      settler.Hex(),
+			ParentHash:   args.ParentHash,
+			BudgetMicros: args.BudgetMicros,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(parentRes.States) != 2 || parentRes.States[0].Data == "" || parentRes.States[1].Error == "" {
+			t.Fatalf("unexpected parent-only batch states: %+v", parentRes.States)
+		}
+		return &GetFluxPoolStateResult{
+			Boot:       res.Boot,
+			ParentHash: res.ParentHash,
+			EnvHash:    res.EnvHash,
+			Data:       res.States[0].Data,
+		}, nil
+	}
+	checkPreparedPoolStateFixture(t, "testdata/fluxpool-state.json", fluxPoolRouter, true, "", read, get)
+}
