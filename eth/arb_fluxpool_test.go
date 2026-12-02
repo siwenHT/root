@@ -254,18 +254,23 @@ func TestFluxPoolStatesBatchMatchesSingleAndIsolatesErrors(t *testing.T) {
 		if res.States[1].Error == "" || res.States[1].Data != "" {
 			t.Fatalf("expected isolated error for unregistered pool: %+v", res.States[1])
 		}
-		// Also verify parent-only path without post_handle.
-		parentRes, err := api.GetFluxPoolStates(GetFluxPoolStatesArgs{
+		// Also verify parent-only path fails cleanly when canonical parent has no deployment
+		// or parent hash is unknown.
+		if _, err := api.GetFluxPoolStates(GetFluxPoolStatesArgs{
 			PoolIDs:      []string{poolHex, badPool},
 			Settler:      settlerHex,
 			ParentHash:   args.ParentHash,
 			BudgetMicros: args.BudgetMicros,
-		})
-		if err != nil {
-			return nil, err
+		}); err == nil {
+			t.Fatal("expected unsupported deployment on empty canonical parent")
 		}
-		if len(parentRes.States) != 2 || parentRes.States[0].Data == "" || parentRes.States[1].Error == "" {
-			t.Fatalf("unexpected parent-only batch states: %+v", parentRes.States)
+		if _, err := api.GetFluxPoolStates(GetFluxPoolStatesArgs{
+			PoolIDs:      []string{poolHex},
+			Settler:      settlerHex,
+			ParentHash:   common.Hash{}.Hex(),
+			BudgetMicros: args.BudgetMicros,
+		}); err == nil {
+			t.Fatal("accepted unavailable parent")
 		}
 		return &GetFluxPoolStateResult{
 			Boot:       res.Boot,
