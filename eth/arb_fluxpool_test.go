@@ -215,7 +215,8 @@ func TestFluxPoolStateWithExplicitSettlerAndRejectsMalformedSettler(t *testing.T
 }
 
 func TestFluxPoolStatesBatchMatchesSingleAndIsolatesErrors(t *testing.T) {
-	settler := common.HexToAddress("0xd52e8e422a352ac1afdc2bd6ec533d41b20acb7b")
+	settlerHex := "0xd52e8e422a352ac1afdc2bd6ec533d41b20acb7b"
+	settler := common.HexToAddress(settlerHex)
 	badPool := common.HexToHash("0x1234").Hex()
 	poolHex := fluxPoolID.Hex()
 	read := func(c *poolCaller) ([]byte, error) { return readFluxPool(c, fluxPoolID, &settler) }
@@ -231,7 +232,7 @@ func TestFluxPoolStatesBatchMatchesSingleAndIsolatesErrors(t *testing.T) {
 		}
 		res, err := api.GetFluxPoolStates(GetFluxPoolStatesArgs{
 			PoolIDs:      []string{poolHex, badPool, poolHex},
-			Settler:      settler.Hex(),
+			Settler:      settlerHex,
 			ParentHash:   args.ParentHash,
 			RequestID:    args.RequestID,
 			PostHandle:   args.PostHandle,
@@ -256,7 +257,7 @@ func TestFluxPoolStatesBatchMatchesSingleAndIsolatesErrors(t *testing.T) {
 		// Also verify parent-only path without post_handle.
 		parentRes, err := api.GetFluxPoolStates(GetFluxPoolStatesArgs{
 			PoolIDs:      []string{poolHex, badPool},
-			Settler:      settler.Hex(),
+			Settler:      settlerHex,
 			ParentHash:   args.ParentHash,
 			BudgetMicros: args.BudgetMicros,
 		})
