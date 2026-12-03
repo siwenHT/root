@@ -161,13 +161,20 @@ func TestMetricBooksAtParentParallelIsolatesErrorsAndShortCircuitsPaused(t *test
 	// Selector slot0 = 0xc815641c; for brevity return slot0 from byte compare on calldata byte 35 (paused=2, broken=3):
 	// Simple dispatch: check if msg.data.length == 36 (slot0) -> return (calldataload(4)==paused ? 1 : 0) in 32 bytes;
 	// else revert if calldataload(4)==broken, else return 32 bytes 0x20.
-	providerCode := common.FromHex(
-		"0x36602414602857" + // if len == 36 goto slot0 (0x28)
-			"60043561010314602457" + // if arg0 == 0x103 goto rev (0x24)
-			"602060005260206000f3" + // return 32
-			"5b60006000fd" + // 0x24: revert
-			"5b6004356101021460005260206000f3", // 0x28: slot0 paused=(arg0==0x102)
-	)
+	var providerCode []byte
+	pEmit := func(b ...byte) { providerCode = append(providerCode, b...) }
+	// 00: if calldatasize == 36 goto lSlot0 ([5]=lSlot0)
+	pEmit(0x36, 0x60, 0x24, 0x14, 0x60, 0x00, 0x57)
+	// 07: if calldataload(4) == 0x0103 goto lRev ([15]=lRev)
+	pEmit(0x60, 0x04, 0x35, 0x61, 0x01, 0x03, 0x14, 0x60, 0x00, 0x57)
+	// return 32-byte word 0x20
+	pEmit(0x60, 0x20, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3)
+	lRev := byte(len(providerCode))
+	pEmit(0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd)
+	lSlot0 := byte(len(providerCode))
+	pEmit(0x5b, 0x60, 0x04, 0x35, 0x61, 0x01, 0x02, 0x14, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3)
+	providerCode[5] = lSlot0
+	providerCode[15] = lRev
 	caller.wrapped.SetCode(metricDataProvider, providerCode, 0)
 
 	hItem, err := readMetricBookAtParent(caller, healthy, 1, false)
