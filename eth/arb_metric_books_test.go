@@ -1,7 +1,9 @@
 package eth
 
 import (
+	"encoding/binary"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,5 +108,187 @@ func TestMetricLargeDepthKeepsOtherViewGasCaps(t *testing.T) {
 	}
 	if _, err := readMetricBook(caller, ordinary); err != ErrViewCallReverted {
 		t.Fatalf("ordinary depth must keep the existing gas cap, got %v", err)
+	}
+}
+
+func appendU256Word(buf []byte, val uint64) []byte {
+	var word [32]byte
+	binary.BigEndian.PutUint64(word[24:], val)
+	return append(buf, word[:]...)
+}
+
+func encodeMetricDepthPayload(bidOut uint64, askOut uint64) []byte {
+	// Outer ABI wrapper: offset 32 (word 0), then struct body starting at word 1 (byte 32):
+	// body+0..159: 5 unused header words (bid/ask prices etc.)
+	// body+160: rel offset to asks array = 224
+	// body+192: rel offset to bids array = 224 + 32 + 224 = 480
+	// each array: count=1 (32B), 1 entry (224B, with output at entry+128)
+	out := make([]byte, 0, 32+224+2*(32+224))
+	out = appendU256Word(out, 32)
+	for i := 0; i < 5; i++ {
+		out = appendU256Word(out, 1)
+	}
+	out = appendU256Word(out, 224)
+	out = appendU256Word(out, 480)
+	for _, qty := range []uint64{askOut, bidOut} {
+		out = appendU256Word(out, 1) // array len = 1
+		var entry [224]byte
+		binary.BigEndian.PutUint64(entry[128+24:128+32], qty)
+		out = append(out, entry[:]...)
+	}
+	return out
+}
+
+func TestMetricBooksAtParentParallelIsolatesErrorsAndShortCircuitsPaused(t *testing.T) {
+	x, _, chain := prefixFixture(t)
+	defer chain.Stop()
+	node := &Ethereum{blockchain: chain}
+	svc, err := node.newArbService(arbServiceConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &ArbAPI{svc: svc}
+	healthy := common.HexToAddress("0x0000000000000000000000000000000000000101")
+	paused := common.HexToAddress("0x0000000000000000000000000000000000000102")
+	broken := common.HexToAddress("0x0000000000000000000000000000000000000103")
+
+	immCode := common.FromHex("0x604260005260406000f3")
+	caller := newPoolCallerOver(chain, x.base, x.parent, newReadBudget(defaultMaxReads, time.Second))
+	caller.evm.TxContext.Origin = common.Address{}
+	caller.wrapped.SetCode(healthy, immCode, 0)
+	// Mock provider: on slot0(addr) return non-zero when word[31]==0x02 (paused), else 0;
+	// on getLiquidityDepthLive(addr, bins) return 32-byte word=32 when healthy, revert on broken (word[31]==0x03).
+	// Selector slot0 = 0xc815641c; for brevity return slot0 from byte compare on calldata byte 35 (paused=2, broken=3):
+	// Simple dispatch: check if msg.data.length == 36 (slot0) -> return (calldataload(4)==paused ? 1 : 0) in 32 bytes;
+	// else revert if calldataload(4)==broken, else return 32 bytes 0x20.
+	providerCode := common.FromHex(
+		"0x36602414602857" + // if len == 36 goto slot0 (0x28)
+			"60043561010314602457" + // if arg0 == 0x103 goto rev (0x24)
+			"602060005260206000f3" + // return 32
+			"5b60006000fd" + // 0x24: revert
+			"5b6004356101021460005260206000f3", // 0x28: slot0 paused=(arg0==0x102)
+	)
+	caller.wrapped.SetCode(metricDataProvider, providerCode, 0)
+
+	hItem, err := readMetricBookAtParent(caller, healthy, 1, false)
+	if err != nil || hItem.Paused || hItem.Error != "" || hItem.Immutable == "" || hItem.Data == "" || hItem.Slot0 == "" {
+		t.Fatalf("healthy item failed: %+v err=%v", hItem, err)
+	}
+	pItem, err := readMetricBookAtParent(caller, paused, 1, false)
+	if err != nil || !pItem.Paused || pItem.Immutable != "" || pItem.Data != "" || pItem.Error == "" {
+		t.Fatalf("paused pool should short-circuit before immutables/depth: %+v err=%v", pItem, err)
+	}
+	if _, err := readMetricBookAtParent(caller, broken, 1, false); err == nil {
+		t.Fatal("broken pool should return an error")
+	}
+
+	// API validation checks
+	if _, err := api.GetMetricBooksAtParent(GetMetricBooksAtParentArgs{
+		ParentHash: common.Hash{}.Hex(), Pools: []string{healthy.Hex()}, BudgetMicros: 50_000,
+	}); err == nil {
+		t.Fatal("rejected missing parent failed")
+	}
+	if _, err := api.GetMetricBooksAtParent(GetMetricBooksAtParentArgs{
+		ParentHash: x.parent.Hash().Hex(), Pools: nil, BudgetMicros: 50_000,
+	}); err == nil {
+		t.Fatal("empty pools must fail")
+	}
+	if _, err := api.GetMetricBooksAtParent(GetMetricBooksAtParentArgs{
+		ParentHash: x.parent.Hash().Hex(), Pools: []string{"bad"}, BudgetMicros: 50_000,
+	}); err == nil {
+		t.Fatal("malformed pool address must fail")
+	}
+	// Run live GetMetricBooksAtParent against real canonical parent (pools have no code on genesis, so isolated errors return cleanly per pool)
+	res, err := api.GetMetricBooksAtParent(GetMetricBooksAtParentArgs{
+		ParentHash:   x.parent.Hash().Hex(),
+		Pools:        []string{healthy.Hex(), paused.Hex(), broken.Hex()},
+		Bins:         1,
+		FallbackFull: true,
+		BudgetMicros: 5_000_000,
+	})
+	if err != nil {
+		t.Fatalf("GetMetricBooksAtParent failed: %v", err)
+	}
+	if res.Boot != svc.boot || res.ParentHash != x.parent.Hash().Hex() || len(res.Books) != 3 {
+		t.Fatalf("unexpected GetMetricBooksAtParent envelope: %+v", res)
+	}
+	for i, addr := range []common.Address{healthy, paused, broken} {
+		if res.Books[i].Pool != strings.ToLower(addr.Hex()) || res.Books[i].Error == "" {
+			t.Fatalf("expected isolated error for genesis pool %d: %+v", i, res.Books[i])
+		}
+	}
+}
+
+func TestMetricBooksAtParentFallbackFullWhenSingleSided(t *testing.T) {
+	both := encodeMetricDepthPayload(10, 20)
+	if !metricDepthHasBothSides(both) {
+		t.Fatal("expected two-sided liquidity")
+	}
+	bidOnly := encodeMetricDepthPayload(10, 0)
+	if metricDepthHasBothSides(bidOnly) {
+		t.Fatal("bid-only must be detected as single-sided")
+	}
+	askOnly := encodeMetricDepthPayload(0, 20)
+	if metricDepthHasBothSides(askOnly) {
+		t.Fatal("ask-only must be detected as single-sided")
+	}
+	if metricDepthHasBothSides([]byte{1, 2, 3}) {
+		t.Fatal("truncated buffer must be treated as single-sided")
+	}
+
+	x, _, chain := prefixFixture(t)
+	defer chain.Stop()
+	caller := newPoolCallerOver(chain, x.base, x.parent, newReadBudget(defaultMaxReads, time.Second))
+	caller.evm.TxContext.Origin = common.Address{}
+	twoSidedPool := common.HexToAddress("0x0000000000000000000000000000000000000201")
+	singleSidedPool := common.HexToAddress("0x0000000000000000000000000000000000000202")
+	immCode := common.FromHex("0x604260005260406000f3")
+	caller.wrapped.SetCode(twoSidedPool, immCode, 0)
+	caller.wrapped.SetCode(singleSidedPool, immCode, 0)
+
+	// Store payloads in metricDataProvider code as CODECOPY blocks:
+	// Build a contract that inspects len==36 -> 32B zeros; else if calldataload(4)==0x201 -> return both;
+	// else if calldataload(36)==1 -> return bidOnly; else return both.
+	bothCode := encodeMetricDepthPayload(10, 20)
+	singleCode := encodeMetricDepthPayload(10, 0)
+	var code []byte
+	emit := func(b ...byte) { code = append(code, b...) }
+	// 00: CALLDATASIZE, PUSH1 36, EQ, PUSH1 Lslot0, JUMPI  (indices: [5]=Lslot0)
+	emit(0x36, 0x60, 0x24, 0x14, 0x60, 0x00, 0x57)
+	// 07: PUSH1 4, CALLDATALOAD, PUSH2 0x0201, EQ, PUSH1 Lboth, JUMPI  (indices: [15]=Lboth)
+	emit(0x60, 0x04, 0x35, 0x61, 0x02, 0x01, 0x14, 0x60, 0x00, 0x57)
+	// 17: PUSH1 36, CALLDATALOAD, PUSH1 1, EQ, PUSH1 Lsingle, JUMPI  (indices: [24]=Lsingle)
+	emit(0x60, 0x24, 0x35, 0x60, 0x01, 0x14, 0x60, 0x00, 0x57)
+	// 26: PUSH1 Lboth, JUMP (index [27]=Lboth)
+	emit(0x60, 0x00, 0x56)
+	lSlot0 := byte(len(code))
+	emit(0x5b, 0x60, 0x20, 0x60, 0x00, 0xf3)
+	lBoth := byte(len(code))
+	bothLenHi, bothLenLo := byte(len(bothCode)>>8), byte(len(bothCode))
+	emit(0x5b, 0x61, bothLenHi, bothLenLo, 0x61, 0x00, 0x00, 0x60, 0x00, 0x39, 0x61, bothLenHi, bothLenLo, 0x60, 0x00, 0xf3)
+	bothOffPos := len(code) - 11
+	lSingle := byte(len(code))
+	singleLenHi, singleLenLo := byte(len(singleCode)>>8), byte(len(singleCode))
+	emit(0x5b, 0x61, singleLenHi, singleLenLo, 0x61, 0x00, 0x00, 0x60, 0x00, 0x39, 0x61, singleLenHi, singleLenLo, 0x60, 0x00, 0xf3)
+	singleOffPos := len(code) - 11
+	bothDataOff := uint16(len(code))
+	code = append(code, bothCode...)
+	singleDataOff := uint16(len(code))
+	code = append(code, singleCode...)
+	code[5] = lSlot0
+	code[15] = lBoth
+	code[24] = lSingle
+	code[27] = lBoth
+	binary.BigEndian.PutUint16(code[bothOffPos:bothOffPos+2], bothDataOff)
+	binary.BigEndian.PutUint16(code[singleOffPos:singleOffPos+2], singleDataOff)
+	caller.wrapped.SetCode(metricDataProvider, code, 0)
+
+	r1, err := readMetricBookAtParent(caller, twoSidedPool, 1, true)
+	if err != nil || r1.FullDepth {
+		t.Fatalf("two-sided pool at bins=1 must not upgrade: %+v err=%v", r1, err)
+	}
+	r2, err := readMetricBookAtParent(caller, singleSidedPool, 1, true)
+	if err != nil || !r2.FullDepth {
+		t.Fatalf("single-sided pool with fallback_full=true must upgrade to bins=255: %+v err=%v", r2, err)
 	}
 }
