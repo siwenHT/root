@@ -150,6 +150,8 @@ type JobOutcome struct {
 	// Pure decimal-string values only (no EVM types in this layer); the adapter shapes
 	// each into its v2/v3 wire object by Kind.
 	Snapshots []PoolSnapshot
+	// DirtyAccounts carries lowercase 0x addresses written by a target tx (nil if unmeasured).
+	DirtyAccounts []string
 }
 
 // PoolSnapshot is one pool's post-state read, wire-reportable as decimal strings

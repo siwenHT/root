@@ -12,7 +12,9 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -78,18 +80,26 @@ func (api *ArbAPI) mapTargetOutcome(parentHandle string, ident arb.HandleIdentit
 		gas = res.UsedGas
 	}
 	post := ""
+	var dirtyAccounts []string
 	if success && res.PostState != nil {
 		ps, _ := api.svc.handleStates.get(parentHandle)
 		if ps != nil {
 			post = api.svc.registerPostChild(parentHandle, ident, res.PostState, ps.header)
 		}
+		rawDirty := res.PostState.GetDirtyAccounts()
+		dirtyAccounts = make([]string, 0, len(rawDirty))
+		for _, addr := range rawDirty {
+			dirtyAccounts = append(dirtyAccounts, strings.ToLower(addr.Hex()))
+		}
+		sort.Strings(dirtyAccounts)
 	}
 	return &arb.JobOutcome{
-		Kind:       "target",
-		Metering:   meteringFrom(budget, gas),
-		Complete:   success,
-		PostHandle: post,
-		ErrCode:    nonSuccessCode(res.Class.Status),
+		Kind:          "target",
+		Metering:      meteringFrom(budget, gas),
+		Complete:      success,
+		PostHandle:    post,
+		ErrCode:       nonSuccessCode(res.Class.Status),
+		DirtyAccounts: dirtyAccounts,
 	}
 }
 

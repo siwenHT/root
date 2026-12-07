@@ -294,8 +294,13 @@ func jobResultPayload(o *arb.JobOutcome) any {
 			snaps = append(snaps, poolSnapshotWire(s))
 		}
 		return map[string]any{"snapshots": snaps}
+	case "target":
+		if !o.Complete || o.DirtyAccounts == nil {
+			return nil
+		}
+		return map[string]any{"dirty_accounts": o.DirtyAccounts}
 	default:
-		return nil // target / bundle: no extra payload
+		return nil // bundle: no extra payload
 	}
 }
 
