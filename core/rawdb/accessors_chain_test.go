@@ -26,6 +26,7 @@ import (
 	"math/rand"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/keccak"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
@@ -503,6 +505,87 @@ func checkBlobSidecarsRLP(have, want types.BlobSidecars) error {
 		}
 	}
 	return nil
+}
+
+// Reading the hot chain must not queue behind a disk freezer batch.
+func TestHotReadsDuringFreeze(t *testing.T) {
+	db, err := Open(NewMemoryDatabase(), OpenOptions{Ancient: t.TempDir()})
+	require.NoError(t, err)
+	defer db.Close()
+
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(42)})
+	hash, number := block.Hash(), block.NumberU64()
+	WriteBlock(db, block)
+	WriteCanonicalHash(db, hash, number)
+	WriteTd(db, hash, number, big.NewInt(100))
+	WriteReceipts(db, hash, number, nil)
+	WriteBlobSidecars(db, hash, number, nil)
+
+	// Use a wrapped database like node.closeTrackingDB.
+	wrapped := struct{ ethdb.Database }{db}
+	_, err = db.ModifyAncients(func(ethdb.AncientWriteOp) error {
+		done := make(chan bool, 1)
+		go func() {
+			done <- ReadCanonicalHash(wrapped, number) == hash &&
+				len(ReadHeaderRLP(wrapped, hash, number)) > 0 &&
+				len(ReadBodyRLP(wrapped, hash, number)) > 0 &&
+				len(ReadCanonicalBodyRLP(wrapped, number, nil)) > 0 &&
+				len(ReadTdRLP(wrapped, hash, number)) > 0 &&
+				len(ReadReceiptsRLP(wrapped, hash, number)) > 0 &&
+				len(ReadCanonicalReceiptsRLP(wrapped, number, nil)) > 0 &&
+				len(ReadBlobSidecarsRLP(wrapped, hash, number)) > 0 &&
+				ReadCanonicalHash(wrapped, number+1) == (common.Hash{})
+		}()
+		select {
+		case ok := <-done:
+			if !ok {
+				return fmt.Errorf("incorrect hot data during freeze")
+			}
+		case <-time.After(2 * time.Second):
+			return fmt.Errorf("hot read waited for freezer writer")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+type freezeOnCheck struct {
+	ethdb.Database
+	freeze func()
+}
+
+func (db *freezeOnCheck) Ancients() (uint64, error) {
+	frozen, err := db.Database.Ancients()
+	if db.freeze != nil {
+		db.freeze()
+		db.freeze = nil
+	}
+	return frozen, err
+}
+
+// Simulate publication and deletion between checking the frontier and reading KV.
+func TestReadAcrossFreezeBoundary(t *testing.T) {
+	db, err := Open(NewMemoryDatabase(), OpenOptions{Ancient: t.TempDir()})
+	require.NoError(t, err)
+	defer db.Close()
+
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(0)})
+	hash := block.Hash()
+	WriteCanonicalHash(db, hash, 0)
+	wrapped := &freezeOnCheck{db, func() {
+		_, err := WriteAncientBlocks(db, []*types.Block{block}, types.EncodeBlockReceiptLists([]types.Receipts{nil}), big.NewInt(100))
+		require.NoError(t, err)
+		DeleteCanonicalHash(db, 0)
+	}}
+	require.Equal(t, hash, ReadCanonicalHash(wrapped, 0))
+	require.Nil(t, wrapped.freeze)
+
+	// The freezer wins over stale KV entries. Fork data still comes from KV.
+	fork := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(0), Extra: []byte("fork")})
+	WriteBlock(db, fork)
+	WriteCanonicalHash(db, fork.Hash(), 0)
+	require.Equal(t, hash, ReadCanonicalHash(db, 0))
+	require.Equal(t, fork.Hash(), ReadHeader(db, fork.Hash(), 0).Hash())
 }
 
 func TestAncientStorage(t *testing.T) {
