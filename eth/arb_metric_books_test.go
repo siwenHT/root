@@ -89,25 +89,30 @@ func TestMetricBooksUsePostStateChildAndIsolatedCalls(t *testing.T) {
 	}
 }
 
-func TestMetricLargeDepthKeepsOtherViewGasCaps(t *testing.T) {
+func TestMetricDepthGasKeepsOtherViewGasCaps(t *testing.T) {
 	x, _, chain := prefixFixture(t)
 	defer chain.Stop()
 	caller := newPoolCallerOver(chain, x.base, x.parent, newReadBudget(defaultMaxReads, time.Second))
 	deep := common.HexToAddress("0x06c24ec733b33fb9f57f4c2ca1f3a4fab16b686e")
 	ordinary := common.HexToAddress("0x213de872f182ef96ae7025e13224237acd4bc562")
+	heavy := common.HexToAddress("0x0000000000000000000000000000000000000104")
 	// Return 32 bytes. Only the two-argument depth entry expands memory by 1 MiB,
-	// which costs more than viewGas and less than the BNCB depth allowance.
+	// which costs more than viewGas and less than metricDepthGas.
 	lens := common.FromHex("0x60443614600c5760206000f35b6001621000005260206000f3")
 	// Return getImmutables-shaped words with 100 or 26 bins starting at zero.
 	caller.wrapped.SetCode(deep, common.FromHex("0x6063610140526101606000f3"), 0)
 	caller.wrapped.SetCode(ordinary, common.FromHex("0x6019610140526101606000f3"), 0)
+	// getImmutables itself expands memory by 1 MiB: still bounded by viewGas.
+	caller.wrapped.SetCode(heavy, common.FromHex("0x600162100000526101606000f3"), 0)
 	caller.wrapped.SetCode(metricDataProvider, lens, 0)
-	book, err := readMetricBook(caller, deep)
-	if err != nil || book.Data == "" || book.Slot0 == "" || book.Immutable == "" {
-		t.Fatalf("large depth read failed: %+v, %v", book, err)
+	for _, pool := range []common.Address{deep, ordinary} {
+		book, err := readMetricBook(caller, pool)
+		if err != nil || book.Data == "" || book.Slot0 == "" || book.Immutable == "" {
+			t.Fatalf("depth read of %s failed: %+v, %v", pool, book, err)
+		}
 	}
-	if _, err := readMetricBook(caller, ordinary); err != ErrViewCallReverted {
-		t.Fatalf("ordinary depth must keep the existing gas cap, got %v", err)
+	if _, err := readMetricBook(caller, heavy); err != ErrViewCallReverted {
+		t.Fatalf("getImmutables must keep the view gas cap, got %v", err)
 	}
 }
 
