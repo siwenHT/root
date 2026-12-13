@@ -150,6 +150,10 @@ func TestMetricNarrowBookDepthAllowsOverViewGas(t *testing.T) {
 	if err != nil || item.Error != "" || item.Data == "" {
 		t.Fatalf("narrow book parent depth read over view gas failed: %+v, %v", item, err)
 	}
+	// The shallow price read and its full-depth fallback keep the view cap.
+	if item, err := readMetricBookAtParent(caller, narrow, 1, true); err == nil && item.Error == "" {
+		t.Fatalf("narrow shallow read must keep the view gas cap: %+v", item)
+	}
 }
 
 func appendU256Word(buf []byte, val uint64) []byte {
