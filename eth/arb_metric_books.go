@@ -121,6 +121,10 @@ func encodeMetricSlot0Call(pool common.Address) []byte {
 	return data
 }
 
+// metricLargeDepthGas bounds the full-depth read of a 100-bin book. Some
+// live books need about 5.3M gas for 255 bins (OPT-058), so 5M ran out of gas.
+const metricLargeDepthGas = 10_000_000
+
 func metricDepthGasCap(caller *poolCaller, immutable []byte) uint64 {
 	// getImmutables encodes the inclusive int16 bin bounds in words 9 and 10.
 	// The ordinary view cap covers the 40-bin book but not the 100-bin books.
@@ -128,7 +132,7 @@ func metricDepthGasCap(caller *poolCaller, immutable []byte) uint64 {
 		low := int16(binary.BigEndian.Uint16(immutable[9*32+30 : 10*32]))
 		high := int16(binary.BigEndian.Uint16(immutable[10*32+30 : 11*32]))
 		if int32(high)-int32(low) >= 40 {
-			return 5_000_000
+			return metricLargeDepthGas
 		}
 	}
 	return caller.gasCap
