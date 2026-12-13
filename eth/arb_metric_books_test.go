@@ -117,13 +117,33 @@ func TestMetricLargeDepthAllowsBooksOverFiveMillionGas(t *testing.T) {
 	caller := newPoolCallerOver(chain, x.base, x.parent, newReadBudget(defaultMaxReads, time.Second))
 	deep := common.HexToAddress("0x06c24ec733b33fb9f57f4c2ca1f3a4fab16b686e")
 	// The two-argument depth entry expands memory to 0x1c0020 bytes, about
-	// 6.6M gas: over the former 5M allowance, under metricLargeDepthGas.
+	// 6.6M gas: over the former 5M allowance, under metricDepthGas.
 	lens := common.FromHex("0x60443614600c5760206000f35b6001621c00005260206000f3")
 	caller.wrapped.SetCode(deep, common.FromHex("0x6063610140526101606000f3"), 0)
 	caller.wrapped.SetCode(metricDataProvider, lens, 0)
 	book, err := readMetricBook(caller, deep)
 	if err != nil || book.Data == "" || book.Slot0 == "" || book.Immutable == "" {
 		t.Fatalf("depth read over 5M gas failed: %+v, %v", book, err)
+	}
+}
+
+func TestMetricNarrowBookDepthAllowsOverViewGas(t *testing.T) {
+	x, _, chain := prefixFixture(t)
+	defer chain.Stop()
+	caller := newPoolCallerOver(chain, x.base, x.parent, newReadBudget(defaultMaxReads, time.Second))
+	narrow := common.HexToAddress("0x611f9025c3b319e8e3bf89142704d2eab25dae1a")
+	// A 29-bin book (high word 0x1d) whose depth read costs about 6.6M gas, as
+	// live 29- and 39-bin books did: the bin span must not pick the 2M view cap.
+	lens := common.FromHex("0x60443614600c5760206000f35b6001621c00005260206000f3")
+	caller.wrapped.SetCode(narrow, common.FromHex("0x601d610140526101606000f3"), 0)
+	caller.wrapped.SetCode(metricDataProvider, lens, 0)
+	book, err := readMetricBook(caller, narrow)
+	if err != nil || book.Data == "" {
+		t.Fatalf("narrow book depth read over view gas failed: %+v, %v", book, err)
+	}
+	item, err := readMetricBookAtParent(caller, narrow, 255, false)
+	if err != nil || item.Error != "" || item.Data == "" {
+		t.Fatalf("narrow book parent depth read over view gas failed: %+v, %v", item, err)
 	}
 }
 

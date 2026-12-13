@@ -121,22 +121,10 @@ func encodeMetricSlot0Call(pool common.Address) []byte {
 	return data
 }
 
-// metricLargeDepthGas bounds the full-depth read of a 100-bin book. Some
-// live books need about 5.3M gas for 255 bins (OPT-058), so 5M ran out of gas.
-const metricLargeDepthGas = 10_000_000
-
-func metricDepthGasCap(caller *poolCaller, immutable []byte) uint64 {
-	// getImmutables encodes the inclusive int16 bin bounds in words 9 and 10.
-	// The ordinary view cap covers the 40-bin book but not the 100-bin books.
-	if len(immutable) >= 11*32 {
-		low := int16(binary.BigEndian.Uint16(immutable[9*32+30 : 10*32]))
-		high := int16(binary.BigEndian.Uint16(immutable[10*32+30 : 11*32]))
-		if int32(high)-int32(low) >= 40 {
-			return metricLargeDepthGas
-		}
-	}
-	return caller.gasCap
-}
+// metricDepthGas bounds every Metric depth lens read. Its cost follows the
+// book's liquidity, not its bin span: live books of 29 and 39 bins need
+// 6.7M-7.8M gas for 255 bins (OPT-058), well over the 2M view cap.
+const metricDepthGas = 10_000_000
 
 func metricWordUint64(data []byte, offset uint64) (uint64, bool) {
 	if offset+32 > uint64(len(data)) {
@@ -204,7 +192,7 @@ func readMetricBook(caller *poolCaller, pool common.Address) (MetricBookResult, 
 	offchain.Origin = common.Address{}
 	caller.evm.SetTxContext(offchain)
 	depthCaller := *caller
-	depthCaller.gasCap = metricDepthGasCap(caller, immutable)
+	depthCaller.gasCap = metricDepthGas
 	depth, err := isolatedPoolCall(&depthCaller, metricDataProvider, data)
 	caller.evm.SetTxContext(context)
 	if err != nil {
@@ -234,7 +222,7 @@ func readMetricBookAtParent(caller *poolCaller, pool common.Address, bins uint8,
 		return item, err
 	}
 	depthCaller := *caller
-	depthCaller.gasCap = metricDepthGasCap(caller, immutable)
+	depthCaller.gasCap = metricDepthGas
 	depth, err := isolatedPoolCall(&depthCaller, metricDataProvider, encodeMetricDepthCall(pool, bins))
 	if errors.Is(err, ErrReadBudgetTripped) {
 		return item, err
